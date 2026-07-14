@@ -611,6 +611,8 @@ let currentTotal = 0;
 let currentCredit = 0;
 let changeCoins10 = 0;
 let changeCoins1 = 0;
+let latestHardwareStatus = null;
+let lastHardwareActivity = null;
 
 // DOM refs
 const $ = id => document.getElementById(id);
@@ -619,6 +621,35 @@ const screens = ['screenMode','screenRoutes','screenPayment','screenOnboard','sc
 function showScreen(id) {
     screens.forEach(s => $(s).classList.add('hidden'));
     $(id).classList.remove('hidden');
+}
+
+function formatHardwareTime(value) {
+    return value ? new Date(value).toLocaleTimeString() : 'never';
+}
+
+function renderHardwareStatus(data) {
+    latestHardwareStatus = data;
+
+    const hwStatus = $('hwStatus');
+    const details = [];
+
+    if (data?.lastSeen) details.push(`Last seen: ${formatHardwareTime(data.lastSeen)}`);
+    if (data?.ip) details.push(`IP: ${data.ip}`);
+    if (data?.status) details.push(`Status: ${data.status}`);
+    if (lastHardwareActivity) details.push(lastHardwareActivity);
+
+    hwStatus.title = details.join('\n');
+
+    if (data?.online) {
+        hwStatus.textContent = 'Online';
+        hwStatus.className = 'status-online';
+    } else if (data?.lastSeen) {
+        hwStatus.textContent = 'Offline';
+        hwStatus.className = 'status-offline';
+    } else {
+        hwStatus.textContent = 'Waiting...';
+        hwStatus.className = 'status-offline';
+    }
 }
 
 // Socket Events
@@ -684,6 +715,10 @@ socket.on('state-update', state => {
     }
 });
 
+socket.on('hardware-status', data => {
+    renderHardwareStatus(data);
+});
+
 socket.on('payment-update', data => {
     currentCredit = data.credit;
     updatePaymentBar();
@@ -696,6 +731,8 @@ socket.on('payment-update', data => {
     }
     
     $('hwStatus').textContent = `Last: ${data.device} ₱${data.amount}`;
+    lastHardwareActivity = `Last payment: ${data.device} PHP ${data.amount}`;
+    renderHardwareStatus(latestHardwareStatus);
 });
 
 socket.on('dispense-change', data => {

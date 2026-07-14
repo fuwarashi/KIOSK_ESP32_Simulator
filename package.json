@@ -6,8 +6,12 @@
   "scripts": {
     "start": "node server.js",
     "tunnel": "ngrok http 3000 --subdomain=port-kiosk-tester",
-    "start:all": "concurrently \"npm:start\" \"npm:tunnel\"",
-    "dev": "npm run start:all"
+    "tunnel:start": "ngrok http 3000",
+    "start:all": "concurrently \"npm:start\" \"npm:tunnel:start\"",
+    "dev": "npm run start:all",
+    "update-url": "node update-ngrok-url.js",
+    "update-url:lt": "node update-firmware-url.js",
+    "update-local": "node update-local-url.js"
   },
   "keywords": [],
   "author": "",

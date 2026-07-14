@@ -5,10 +5,14 @@
 // ------------------------------------------------------------
 // Network Configuration
 // ------------------------------------------------------------
-const char* ssid = "Wokwi-GUEST"; 
-const char* password = "";
-const char* kioskApiUrl = "http://192.168.1.183:3000/api/hardware/event";
-const char* kioskStatusUrl = "http://192.168.1.183:3000/api/hardware/status";
+const char* ssid = "Oltek Corp"; 
+const char* password = "hayahAI2026";
+const char* kioskApiUrl = "http://192.168.1.143:3000/api/hardware/event";
+const char* kioskStatusUrl = "http://192.168.1.143:3000/api/hardware/status";
+const char* kioskHeartbeatUrl = "http://192.168.1.143:3000/api/hardware/heartbeat";
+const char* deviceId = "esp32-kiosk-01";
+const char* firmwareVersion = "kiosk-esp32-local-1";
+
 // ------------------------------------------------------------
 // Pin Configurations (Dual Hopper Setup)
 // ------------------------------------------------------------
@@ -46,6 +50,7 @@ const unsigned long billTimeout = 500;
 const unsigned long DISPENSE_TIMEOUT = 15000;
 const bool SIMULATE_HOPPER_PULSES = true;
 const unsigned long SIM_PULSE_INTERVAL_MS = 250;
+const unsigned long HEARTBEAT_INTERVAL_MS = 5000;
 
 // Transaction State
 int totalCredit = 0;
@@ -57,6 +62,23 @@ TransactionState currentState = IDLE;
 int changeDue = 0;
 int change10Coins = 0;
 int change1Coins = 0;
+
+// ------------------------------------------------------------
+// Forward Declarations (required by PlatformIO / raw C++ compiler)
+// ------------------------------------------------------------
+void sendHeartbeatToKiosk();
+void sendPaymentToKiosk(String deviceType, int amount);
+void sendStatusToKiosk(String status, int credit, int change);
+void addCredit(int value, String source);
+void decodeCoins(int pulses);
+void decodeBills(int pulses);
+void calculateChange();
+void dispenseChange();
+void dispenseCoins(String hopperType, byte relayPin, volatile uint16_t &countVar, uint16_t targetCoins);
+void resetTransaction();
+void setItemPrice(int price);
+void printStatus();
+void processSerialCommand(String command);
 
 // ------------------------------------------------------------
 // Interrupt Service Routines (ISRs)
@@ -96,15 +118,69 @@ String getTimestamp() {
   return String(timestamp);
 }
 
+const char* getStateName() {
+  switch (currentState) {
+    case IDLE: return "idle";
+    case AWAITING_PAYMENT: return "awaiting_payment";
+    case CALCULATING_CHANGE: return "calculating_change";
+    case DISPENSING_CHANGE: return "dispensing_change";
+    case COMPLETED: return "completed";
+    default: return "unknown";
+  }
+}
+
+void sendHeartbeatToKiosk() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.setTimeout(3000);
+    http.begin(kioskHeartbeatUrl);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("ngrok-skip-browser-warning", "true");
+
+    JsonDocument doc;
+    doc["source"] = "esp32";
+    doc["deviceId"] = deviceId;
+    doc["firmware"] = firmwareVersion;
+    doc["status"] = getStateName();
+    doc["ip"] = WiFi.localIP().toString();
+    doc["uptimeMs"] = millis();
+    doc["timestamp"] = getTimestamp();
+
+    String jsonPayload;
+    serializeJson(doc, jsonPayload);
+
+    int httpResponseCode = http.POST(jsonPayload);
+
+    static bool heartbeatAnnounced = false;
+    if (httpResponseCode > 0) {
+      if (!heartbeatAnnounced) {
+        Serial.printf("[API] Heartbeat online - Response Code: %d\n", httpResponseCode);
+        heartbeatAnnounced = true;
+      }
+    } else {
+      Serial.printf("[API] Heartbeat failed: %s\n", http.errorToString(httpResponseCode).c_str());
+      heartbeatAnnounced = false;
+    }
+
+    http.end();
+  }
+}
+
 void sendPaymentToKiosk(String deviceType, int amount) {
   if (WiFi.status() == WL_CONNECTED) {
     HTTPClient http;
     http.setTimeout(3000);
     http.begin(kioskApiUrl);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("ngrok-skip-browser-warning", "true");
     
     // Create JSON payload using ArduinoJson
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
+    doc["source"] = "esp32";
+    doc["deviceId"] = deviceId;
+    doc["firmware"] = firmwareVersion;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["uptimeMs"] = millis();
     doc["device"] = deviceType;
     doc["amount"] = amount;
     doc["credit"] = totalCredit;
@@ -131,8 +207,14 @@ void sendStatusToKiosk(String status, int credit, int change) {
     http.setTimeout(3000);
     http.begin(kioskStatusUrl);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("ngrok-skip-browser-warning", "true");
     
-    StaticJsonDocument<256> doc;
+    JsonDocument doc;
+    doc["source"] = "esp32";
+    doc["deviceId"] = deviceId;
+    doc["firmware"] = firmwareVersion;
+    doc["ip"] = WiFi.localIP().toString();
+    doc["uptimeMs"] = millis();
     doc["status"] = status;
     doc["credit"] = credit;
     doc["changeDue"] = change;
@@ -519,17 +601,17 @@ void loop() {
 
   // Test dispense button (manual test mode)
   bool testBtnState = digitalRead(TEST_DISPENSE_BTN);
-if (lastTestBtnState == HIGH && testBtnState == LOW && currentState == IDLE) {
-  delay(50);
-  if (digitalRead(TEST_DISPENSE_BTN) == LOW) {
-    Serial.println("\n[TEST MODE] Manual dispense triggered");
-    dispenseCoins("10 PESO", HOPPER_10_RELAY_PIN, currentHopper10Count, 1);
-    delay(500);
-    dispenseCoins("1 PESO", HOPPER_1_RELAY_PIN, currentHopper1Count, 2);
-    Serial.println("[TEST MODE] Manual dispense complete");
+  if (lastTestBtnState == HIGH && testBtnState == LOW && currentState == IDLE) {
+    delay(50);
+    if (digitalRead(TEST_DISPENSE_BTN) == LOW) {
+      Serial.println("\n[TEST MODE] Manual dispense triggered");
+      dispenseCoins("10 PESO", HOPPER_10_RELAY_PIN, currentHopper10Count, 1);
+      delay(500);
+      dispenseCoins("1 PESO", HOPPER_1_RELAY_PIN, currentHopper1Count, 2);
+      Serial.println("[TEST MODE] Manual dispense complete");
+    }
   }
-}
-lastTestBtnState = testBtnState;
+  lastTestBtnState = testBtnState;
   
   // Blink LED slowly when idle, fast when processing
   if (currentState == IDLE || currentState == AWAITING_PAYMENT) {
@@ -538,5 +620,12 @@ lastTestBtnState = testBtnState;
       digitalWrite(STATUS_LED_PIN, !digitalRead(STATUS_LED_PIN));
       lastBlink = currentMillis;
     }
+  }
+
+  // Send periodic heartbeat to server
+  static unsigned long lastHeartbeat = 0;
+  if (currentMillis - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    sendHeartbeatToKiosk();
+    lastHeartbeat = currentMillis;
   }
 }

@@ -66,6 +66,67 @@ let kioskState = {
     lastHardwareEvent: null
 };
 
+const HARDWARE_TIMEOUT_MS = 15000;
+let hardwareState = {
+    online: false,
+    lastSeen: null,
+    ip: null,
+    status: 'offline',
+    deviceId: null,
+    firmware: null,
+    uptimeMs: null
+};
+
+function getClientIp(req) {
+    const forwardedFor = req.headers['x-forwarded-for'];
+    if (typeof forwardedFor === 'string' && forwardedFor.length > 0) {
+        return forwardedFor.split(',')[0].trim();
+    }
+    return req.socket?.remoteAddress || null;
+}
+
+function getHardwareSnapshot() {
+    return {
+        ...hardwareState,
+        ageMs: hardwareState.lastSeen ? Date.now() - Date.parse(hardwareState.lastSeen) : null
+    };
+}
+
+function emitHardwareStatus() {
+    io.emit('hardware-status', getHardwareSnapshot());
+}
+
+function markHardwareSeen(req, payload = {}) {
+    hardwareState = {
+        online: true,
+        lastSeen: new Date().toISOString(),
+        ip: payload.ip || getClientIp(req),
+        status: payload.status || 'online',
+        deviceId: payload.deviceId || hardwareState.deviceId,
+        firmware: payload.firmware || hardwareState.firmware,
+        uptimeMs: Number.isFinite(payload.uptimeMs) ? payload.uptimeMs : hardwareState.uptimeMs
+    };
+    emitHardwareStatus();
+}
+
+const hardwareWatchdog = setInterval(() => {
+    if (!hardwareState.online || !hardwareState.lastSeen) return;
+
+    const ageMs = Date.now() - Date.parse(hardwareState.lastSeen);
+    if (ageMs > HARDWARE_TIMEOUT_MS) {
+        hardwareState = {
+            ...hardwareState,
+            online: false,
+            status: 'offline'
+        };
+        emitHardwareStatus();
+    }
+}, 5000);
+
+if (typeof hardwareWatchdog.unref === 'function') {
+    hardwareWatchdog.unref();
+}
+
 // ============================================================
 // RECEIPT GENERATOR (Thermal Printer Format)
 // ============================================================
@@ -123,8 +184,30 @@ function generateReceipt(state) {
 // HARDWARE ENDPOINTS (ESP32 → Server)
 // ============================================================
 
+app.post('/api/hardware/heartbeat', (req, res) => {
+    markHardwareSeen(req, {
+        status: req.body.status || 'online',
+        deviceId: req.body.deviceId,
+        firmware: req.body.firmware,
+        ip: req.body.ip,
+        uptimeMs: req.body.uptimeMs
+    });
+
+    res.json({ status: 'ok', hardware: getHardwareSnapshot() });
+});
+
 app.post('/api/hardware/event', (req, res) => {
-    const { device, amount, credit, timestamp } = req.body;
+    const { device, amount, credit, timestamp, source, deviceId, firmware, ip, uptimeMs } = req.body;
+
+    if (source === 'esp32') {
+        markHardwareSeen(req, {
+            status: 'payment_event',
+            deviceId,
+            firmware,
+            ip,
+            uptimeMs
+        });
+    }
     
     // Only accept money during active payment phase
     if (kioskState.mode === 'BOOKING_PAYMENT') {
@@ -152,7 +235,17 @@ app.post('/api/hardware/event', (req, res) => {
 });
 
 app.post('/api/hardware/status', (req, res) => {
-    const { status, changeDue, timestamp } = req.body;
+    const { status, changeDue, timestamp, source, deviceId, firmware, ip, uptimeMs } = req.body;
+
+    if (source === 'esp32') {
+        markHardwareSeen(req, {
+            status,
+            deviceId,
+            firmware,
+            ip,
+            uptimeMs
+        });
+    }
     
     kioskState.changeDue = changeDue || 0;
     
@@ -270,6 +363,7 @@ io.on('connection', (socket) => {
     console.log(`[WS] Frontend connected: ${socket.id}`);
     socket.emit('routes-data', ROUTES);
     socket.emit('state-update', kioskState);
+    socket.emit('hardware-status', getHardwareSnapshot());
     
     socket.on('disconnect', () => {
         console.log(`[WS] Frontend disconnected: ${socket.id}`);
